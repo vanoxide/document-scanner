@@ -18,10 +18,14 @@ def resize_to_height(img, height=WORK_HEIGHT):
     return resized, scale
 
 
-def detect_edges(img):
-    """Grayscale -> Gaussian blur -> Canny -> dilate (closes small gaps in the page outline)."""
+def detect_edges(img, strong_blur=False):
+    """Grayscale -> blur -> Canny -> dilate (closes small gaps in the page outline).
+
+    strong_blur uses a large median filter, which wipes out background texture
+    (wood grain, tablecloth patterns) while keeping the page's straight outline.
+    """
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    blur = cv2.medianBlur(gray, 15) if strong_blur else cv2.GaussianBlur(gray, (5, 5), 0)
     # Automatic Canny thresholds based on the median intensity
     median = np.median(blur)
     lower = int(max(0, 0.66 * median))
@@ -44,31 +48,67 @@ def order_corners(pts):
     ], dtype=np.float32)
 
 
-def find_page_corners(edges, min_area_ratio=0.15):
+def brightness_mask(img):
+    """Otsu threshold on a heavily blurred image: paper is usually the brightest
+    large region in the photo. Used as a fallback when edges are too noisy."""
+    gray = cv2.medianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 21)
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+
+
+def find_page_corners(edges, min_area_ratio=0.03, max_area_ratio=0.95, allow_box=True):
     """Find the 4 corners of the largest quadrilateral contour in an edge map.
 
     Falls back to the minimum-area rectangle around the largest contour if no
-    clean 4-sided polygon is found. Returns None if nothing big enough exists.
+    clean 4-sided polygon is found. Returns None if nothing plausible exists.
+    Contours covering almost the whole frame are rejected: that is background
+    texture merging into one blob, not a page.
     """
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    img_area = edges.shape[0] * edges.shape[1]
+    contours = [c for c in contours
+                if min_area_ratio * img_area <= cv2.contourArea(c) <= max_area_ratio * img_area]
     if not contours:
         return None
-    img_area = edges.shape[0] * edges.shape[1]
     contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
 
+    h, w = edges.shape[:2]
+    margin = 0.03 * min(h, w)
+
+    def hugs_frame(pts):
+        # 3+ corners right at the image border = the photo's own frame, not a page
+        pts = pts.reshape(-1, 2)
+        near = (pts[:, 0] < margin) | (pts[:, 0] > w - margin) | \
+               (pts[:, 1] < margin) | (pts[:, 1] > h - margin)
+        return near.sum() >= 3
+
     for c in contours:
-        if cv2.contourArea(c) < min_area_ratio * img_area:
-            break
         peri = cv2.arcLength(c, True)
         approx = cv2.approxPolyDP(c, 0.02 * peri, True)
-        if len(approx) == 4 and cv2.isContourConvex(approx):
+        if len(approx) == 4 and cv2.isContourConvex(approx) and not hugs_frame(approx):
             return order_corners(approx)
 
-    largest = contours[0]
-    if cv2.contourArea(largest) < min_area_ratio * img_area:
+    if not allow_box:
         return None
-    box = cv2.boxPoints(cv2.minAreaRect(largest))
+    box = cv2.boxPoints(cv2.minAreaRect(contours[0]))
     return order_corners(box)
+
+
+def locate_page(small):
+    """Try progressively more robust strategies until one finds a clean 4-corner page.
+
+    Returns (corners, edge_map_used) in the coordinates of `small`, or (None, edges).
+    """
+    attempts = [detect_edges(small), detect_edges(small, strong_blur=True), brightness_mask(small)]
+    for edges in attempts:  # first pass: only accept a true 4-sided polygon
+        corners = find_page_corners(edges, allow_box=False)
+        if corners is not None:
+            return corners, edges
+    for edges in attempts:  # last resort: bounding box of the largest region
+        corners = find_page_corners(edges)
+        if corners is not None:
+            return corners, edges
+    return None, attempts[0]
 
 
 def warp_to_top_down(img, corners):
@@ -96,8 +136,7 @@ def scan_document(img, color=False):
     README/demo GIF), or None if no page was found.
     """
     small, scale = resize_to_height(img)
-    edges = detect_edges(small)
-    corners_small = find_page_corners(edges)
+    corners_small, edges = locate_page(small)
     if corners_small is None:
         return None
 
