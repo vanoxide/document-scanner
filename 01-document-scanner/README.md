@@ -1,4 +1,6 @@
-# Automatic Document Scanner
+# 01 · Automatic Document Scanner
+
+[← all projects](../README.md)
 
 Turns a phone photo of a page, ID card or receipt taken at an angle into a flat, clean "scanned" image
 (the CamScanner problem), using classical computer vision only. It finds the document's four corners
@@ -65,8 +67,8 @@ so the headline number is not tuned to the images it was developed on.
 
 ```bash
 git clone https://github.com/vanoxide/document-scanner
-cd document-scanner
-pip install -r requirements.txt
+cd document-scanner/01-document-scanner
+pip install -r ../requirements.txt
 python scan.py --input samples/ --output output/ --pdf output/scans.pdf
 ```
 
